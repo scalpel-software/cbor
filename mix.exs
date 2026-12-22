@@ -2,7 +2,7 @@ defmodule CBOR.MixProject do
   use Mix.Project
 
   @source_url "https://github.com/scalpel-software/cbor"
-  @version "2.0.0-rc1"
+  @version "2.0.0-rc2"
 
   def project do
     [
@@ -30,7 +30,7 @@ defmodule CBOR.MixProject do
     [
       {:ex_doc, ">= 0.0.0", only: :dev, runtime: false},
       {:credo, "~> 1.7.18", only: [:dev, :test], runtime: false},
-      {:doctor, "~> 0.22.0", only: :dev},
+      {:doctor, "~> 0.23.0", only: :dev},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:styler, "~> 1.11", only: [:dev, :test], runtime: false},
       {:benchee, "~> 1.3", only: :dev},
@@ -50,8 +50,9 @@ defmodule CBOR.MixProject do
   defp docs do
     [
       extras: [
-        "LICENSE.md": [title: "License"],
-        "README.md": [title: "Overview"]
+        "README.md": [title: "Overview"],
+        "CHANGELOG.md": [title: "Changelog"],
+        "LICENSE.md": [title: "License"]
       ],
       main: "readme",
       source_url: @source_url,
