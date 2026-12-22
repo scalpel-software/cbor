@@ -5,7 +5,68 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.0.0-rc.1]
+## [2.0.0-rc2]
+
+Fixes from a review of rc1. Several change behaviour, so read this section
+if you already use rc1. If you are upgrading from 1.x, read the rc1 section
+as well.
+
+### Breaking changes since rc1
+
+- **`CBOR.encode/1` raises `ArgumentError` on binaries that are not valid
+  UTF-8.** They were emitted as invalid text strings, which other decoders
+  may reject. Wrap raw bytes as `%CBOR.Tag{tag: :bytes, value: binary}`.
+- **Text strings that are not valid UTF-8 are no longer decoded as plain
+  binaries.** Strict mode returns `{:error, :invalid_utf8}`. Lenient mode
+  returns `%CBOR.Tag{tag: :bytes, value: binary}`, or
+  `{:invalid_tag, tag, :non_byte_string_content}` if the text is the content
+  of tag 2, 3 or 24.
+- **Strict mode validates tag 0.** Anything other than a full RFC 3339
+  date-time returns `{:invalid_tag, 0, :not_rfc3339_date_time}`. The rc1
+  docs claimed this, but rc1 accepted bare dates and times. `Time` values
+  written by this library therefore fail strict decoding.
+- **`strict: true` rejects duplicate map keys**, unless `:on_duplicate_key`
+  is set explicitly.
+- **Tag 24 with content other than a byte string is an error in lenient
+  mode too**: `{:invalid_tag, 24, :non_byte_string_content}`. It used to be
+  wrapped, but the wrapped term changed when encoded and decoded again.
+- **`CBOR.TagDecoders.EncodedCBOR` surfaces limit violations in lenient
+  mode.** Exceeding `:max_depth`, or a duplicate key under
+  `on_duplicate_key: :error`, returned `{:ok, wrapped}` before.
+- **Input that ends early is always `:truncated`**, including empty input.
+  Some cases were reported as `:malformed_header`, which now only means a
+  reserved additional-info value.
+- **`MapSet` members are sorted by their encoded bytes**, and members that
+  encode identically raise `ArgumentError`. Set order was unspecified, so
+  terms containing sets were not encoded deterministically.
+- **Dates outside years 0 to 9999 encode as tag 100.** As tag 1004 they did
+  not decode back to a `Date`.
+
+### Fixed
+
+- Tag numbers outside `0..2^64-1` raise `ArgumentError`. Negative ones
+  produced malformed CBOR. Unsupported `:float` tag values raise
+  `ArgumentError` instead of `FunctionClauseError`.
+- Lenient tag 0 with non-string content is wrapped in `%CBOR.Tag{}` instead
+  of failing the whole decode.
+- Tag 1 floats round to the nearest microsecond. `1.001` decoded to
+  `00:00:01.000999`.
+- Bignums larger than the VM can represent stay wrapped in `%CBOR.Tag{}`
+  instead of returning an error.
+- Options that are not a list raise `ArgumentError` instead of being
+  reported as malformed input.
+- The `t:CBOR.decode_error/0` type covers every reason that tag 24
+  validation returns.
+
+### Documentation
+
+- `CBOR.decode/2` documents its options, and the README covers text versus
+  bytes, rolling upgrades from 1.x, and what strict mode does not check.
+- Removed the advice to convert whole-number floats to integers for COSE and
+  CWT. RFC 8949 §4.2.2 leaves that to each protocol. Float encoding is now
+  part of the 2.x stability promise.
+
+## [2.0.0-rc1]
 
 This release brings the library up to RFC 8949 (December 2020) and the
 related ecosystem RFCs (RFC 8943, the cbor-sets-spec). RFC 8949 keeps the
@@ -31,6 +92,9 @@ plug-in registry for user-supplied tag handlers.
   64-bit. Wire bytes change for many floats; decoded values are identical.
 - **Map keys are emitted in bytewise-lex sorted order** (RFC 8949 §4.2.1)
   unconditionally. Wire output is now deterministic for a given map.
+- **Nesting is limited to 256 levels by default.** Deeper data that 1.x
+  decoded now returns `{:error, {:max_depth_exceeded, 256}}`. Pass a larger
+  `:max_depth` to read it.
 - **Minimum runtime requirements**: Elixir 1.17, Erlang/OTP 27.
 - **`CBOR.encode/1` now raises `ArgumentError` on maps whose keys collide
   on the wire.** Previously, encoding `%{:foo => 1, "foo" => 2}` silently
@@ -152,7 +216,7 @@ plug-in registry for user-supplied tag handlers.
   mode, trailing bytes or malformed inner CBOR surface as
   `{:error, {:tag_decoder_failed, 24, reason}}` rather than silently
   falling back to the wrapped form.
-- Optional `CBOR.TagDecoder.decode/2` callback. Decoders that re-enter
+- Optional `c:CBOR.TagDecoder.decode/2` callback. Decoders that re-enter
   `CBOR.decode/2` should implement this form to receive the outer
   call's options snapshot and pass it through. `decode/1` remains
   supported for non-reentrant decoders. The library prefers `decode/2`
@@ -177,15 +241,12 @@ plug-in registry for user-supplied tag handlers.
     still emits this form for `Time`, since CBOR has no IANA-registered
     time-of-day tag yet).
   - Untagged arrays still decode to `List`.
-- Strict mode (`strict: true`) rejects all of the above as invalid per
-  RFC 8949, which is correct strict behaviour.
 - **`Time` round-trips through tag 0** (with a bare RFC 3339 partial-time
   string), which is technically out-of-spec for tag 0 — RFC 8949 §3.4.1
-  expects a full date-time. Strict-mode decode rejects this, so
-  `CBOR.encode(t) |> CBOR.decode(strict: true)` fails on `Time` values
-  this library produced. Callers using strict mode should encode `Time`
+  expects a full date-time. rc1 accepted this form in strict mode; rc2
+  rejects it. Callers whose readers use strict mode should encode `Time`
   manually as a plain text string. The encoder will move to a registered
-  IANA tag once one is assigned for time-of-day; see `specs/TIME-OF-DAY.md`.
+  IANA tag once one is assigned for time-of-day.
 - **Tag 0 round-trip preserves the time-offset on the wire.** v1.x
   silently normalized non-Z offsets to UTC on decode
   (`"2024-01-01T00:00:00+05:00"` → `~U[2023-12-31 19:00:00Z]`), losing
@@ -213,15 +274,10 @@ plug-in registry for user-supplied tag handlers.
 ### Determinism scope
 
 The encoder implements RFC 8949 §4.2.1 (map-key bytewise-lex sort) and
-§4.1 preferred serialization for floats (shortest IEEE 754 form). It
-does **not** implement the additional §4.2.2 rule that integer-valued
-floats must be encoded as integers — `CBOR.encode(1.0)` emits `0xF9
-0x3C 0x00` (binary16), not `0x01`. This preserves float-ness across
-round-trip but means the wire output is **not** byte-identical to a
-fully Core-Deterministic peer (COSE, CWT, content-addressed stores).
-Callers that need byte-identical Core Deterministic output should
-encode integer-valued floats manually as integers before calling
-`CBOR.encode/1`.
+§4.1 preferred serialization for floats (shortest IEEE 754 form).
+Whole-number floats stay floats — `CBOR.encode(1.0)` emits `0xF9 0x3C
+0x00` (binary16), not `0x01`. RFC 8949 §4.2.2 leaves that choice to each
+protocol, so convert them first if yours requires integers.
 
 ### Implementation notes
 
@@ -249,7 +305,7 @@ encode integer-valued floats manually as integers before calling
 ## [1.0.0] - earlier
 
 Initial release as a fork of [excbor](https://github.com/cabo/excbor).
-Module renamed `Cbor` → `CBOR`. `CBOR.decode/1` returns
+Module renamed from "Cbor" to `CBOR`. `CBOR.decode/1` returns
 `{:ok, decoded, rest}`. Atoms encode as strings (except `nil`, `true`,
 `false`, `:__undefined__`). Special floats (`inf`, `-inf`, `nan`)
 represented via `%CBOR.Tag{tag: :float, value: ...}`.

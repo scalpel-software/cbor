@@ -227,7 +227,99 @@ defmodule CBOR.EncoderTest do
     assert CBOR.encode(MapSet.new()) == <<0xD9, 0x01, 0x02, 0x80>>
   end
 
-  # Tag 258 head (order of inner array is impl-defined; verify by round-trip)
+  # Day 2_932_897 is 10000-01-01.
+  test "dates outside years 0..9999 encode as tag 100, others as tag 1004" do
+    assert CBOR.encode(Date.new!(10_000, 1, 1)) == <<0xD8, 0x64, 0x1A, 0x00, 0x2C, 0xC0, 0xA1>>
+    assert <<0xD8, 0x64, _::binary>> = CBOR.encode(Date.new!(-1, 12, 31))
+
+    assert CBOR.encode(~D[9999-12-31]) == <<0xD9, 0x03, 0xEC, 0x6A, "9999-12-31">>
+    assert CBOR.encode(~D[0000-01-01]) == <<0xD9, 0x03, 0xEC, 0x6A, "0000-01-01">>
+  end
+
+  test "dates outside years 0..9999 round-trip" do
+    dates = [
+      Date.new!(-9999, 1, 1),
+      # -4 is a leap year in the proleptic Gregorian calendar
+      Date.new!(-4, 2, 29),
+      Date.new!(-1, 12, 31),
+      Date.new!(10_000, 1, 1),
+      Date.new!(10_000, 2, 29),
+      Date.new!(10_000, 3, 1),
+      # what tag 100 decodes the largest uint64 to
+      Date.new!(50_505_469_855_535_079, 2, 21)
+    ]
+
+    for date <- dates do
+      assert reconstruct(date) == {:ok, date, ""}
+    end
+  end
+
+  describe "binaries that are not valid UTF-8" do
+    test "raise and point to the :bytes tag" do
+      assert_raise ArgumentError, ~r/not valid UTF-8.*%CBOR\.Tag\{tag: :bytes/, fn ->
+        CBOR.encode(<<0xFF>>)
+      end
+    end
+
+    test "raise when nested, including as a map key" do
+      assert_raise ArgumentError, ~r/not valid UTF-8/, fn -> CBOR.encode([<<0xFF>>]) end
+      assert_raise ArgumentError, ~r/not valid UTF-8/, fn -> CBOR.encode(%{<<0xFF>> => 1}) end
+    end
+
+    # Raw binaries are often secrets, and exception messages get logged.
+    test "are not echoed in the error message" do
+      error = assert_raise ArgumentError, fn -> CBOR.encode("hunter2" <> <<0xFF>>) end
+      refute error.message =~ "hunter2"
+      refute error.message =~ "104, 117"
+    end
+
+    test "raise for bitstrings that are not whole bytes" do
+      assert_raise ArgumentError, ~r/3-bit/, fn -> CBOR.encode(<<5::3>>) end
+    end
+
+    test "encode as a byte string when wrapped" do
+      assert CBOR.encode(%CBOR.Tag{tag: :bytes, value: <<0xFF>>}) == <<0x41, 0xFF>>
+    end
+  end
+
+  test "invalid tag numbers raise instead of emitting malformed CBOR" do
+    for tag <- [-1, 0x10000000000000000, 1.0, :nope, "1", nil] do
+      assert_raise ArgumentError, ~r/CBOR tag must be an integer/, fn ->
+        CBOR.encode(%CBOR.Tag{tag: tag, value: 0})
+      end
+    end
+  end
+
+  test "the largest tag number still encodes" do
+    assert CBOR.encode(%CBOR.Tag{tag: 0xFFFFFFFFFFFFFFFF, value: 0}) == <<0xDB, -1::64, 0>>
+  end
+
+  test "%CBOR.Tag{tag: :float} with anything but a special value raises" do
+    assert_raise ArgumentError, ~r/only holds :inf/, fn ->
+      CBOR.encode(%CBOR.Tag{tag: :float, value: 1.0})
+    end
+  end
+
+  # 100 is <<0x18, 0x64>>, -1 is <<0x20>>, "" is <<0x60>>.
+  test "MapSet members are sorted by their encoded bytes" do
+    assert CBOR.encode(MapSet.new(["", -1, 100])) ==
+             <<0xD9, 0x01, 0x02, 0x83, 0x18, 0x64, 0x20, 0x60>>
+  end
+
+  # Past 32 members the VM iterates in hash order, not term order.
+  test "large MapSets are sorted too" do
+    members = Enum.to_list(0..99)
+    list_bytes = CBOR.encode(members)
+
+    assert CBOR.encode(MapSet.new(members)) == <<0xD9, 0x01, 0x02>> <> list_bytes
+  end
+
+  test "MapSet members that encode to the same bytes raise" do
+    assert_raise ArgumentError, ~r/duplicate CBOR set member/, fn ->
+      CBOR.encode(MapSet.new([:a, "a"]))
+    end
+  end
+
   test "MapSet encodes with the tag 258 prefix and round-trips" do
     encoded = CBOR.encode(MapSet.new([1, 2, 3]))
     assert <<0xD9, 0x01, 0x02, _::binary>> = encoded

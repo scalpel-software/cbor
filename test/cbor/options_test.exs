@@ -401,6 +401,55 @@ defmodule CBOR.OptionsTest do
                {:error, {:duplicate_key, "a"}}
     end
 
+    test "strict rejects duplicate keys by default" do
+      encoded = <<0xA2, 0x61, ?a, 0x01, 0x61, ?a, 0x02>>
+
+      assert CBOR.decode(encoded, strict: true) == {:error, {:duplicate_key, "a"}}
+    end
+
+    test "an explicit on_duplicate_key overrides the strict default" do
+      encoded = <<0xA2, 0x61, ?a, 0x01, 0x61, ?a, 0x02>>
+
+      assert CBOR.decode(encoded, strict: true, on_duplicate_key: :last_wins) == {:ok, %{"a" => 2}, ""}
+      assert CBOR.decode(encoded, strict: true, on_duplicate_key: :first_wins) == {:ok, %{"a" => 1}, ""}
+    end
+
+    test "strict tag 0 accepts full RFC 3339 date-times" do
+      for string <- ["2024-01-01T00:00:00Z", "2024-01-01T00:00:00.500Z", "2024-01-01T00:00:00+05:00"] do
+        encoded = CBOR.encode(%CBOR.Tag{tag: 0, value: string})
+
+        assert {:ok, %DateTime{} = datetime, ""} = CBOR.decode(encoded, strict: true)
+        assert CBOR.encode(datetime) == encoded
+      end
+    end
+
+    test "strict tag 0 rejects everything else" do
+      invalid = [
+        # bare time and date, which this library has emitted under tag 0
+        "23:00:07",
+        "2024-01-01",
+        "foo",
+        # no offset
+        "2024-01-01T00:00:00",
+        # ISO 8601 forms outside RFC 3339 as RFC 8949 refines it
+        "2024-01-01 00:00:00Z",
+        "2024-01-01T00:00:00+0500",
+        "2024-01-01T00:00:00Z\n",
+        # right shape, impossible date
+        "2024-13-01T00:00:00Z",
+        # not a string
+        5
+      ]
+
+      for value <- invalid do
+        encoded = CBOR.encode(%CBOR.Tag{tag: 0, value: value})
+
+        assert CBOR.decode(encoded, strict: true) ==
+                 {:error, {:invalid_tag, 0, :not_rfc3339_date_time}},
+               "expected strict to reject #{inspect(value)}"
+      end
+    end
+
     # Tag 37 wrapping a 3-byte string (UUIDDecoder rejects: not 16 bytes).
     # Strict mode shouldn't change the user-decoder fallback contract for
     # non-built-in tags.
@@ -509,9 +558,8 @@ defmodule CBOR.OptionsTest do
       assert CBOR.decode(<<0x18, 0x05>>, strict: true) == {:ok, 5, ""}
     end
 
-    # AI 28-30 is reserved per RFC 8949 §3. `header/1` has no clause →
-    # FunctionClauseError → public rescue labels it `:malformed_header`.
-    # No typed strict-mode reason for reserved AI values.
+    # AI 28-30 is reserved per RFC 8949 §3. Both modes report it with the
+    # same `:malformed_header` reason.
     test "reserved additional-info 28 surfaces as :malformed_header" do
       assert CBOR.decode(<<0x1C>>, strict: true) ==
                {:error, {:not_well_formed, :malformed_header}}
@@ -536,21 +584,6 @@ defmodule CBOR.OptionsTest do
     # integer form for values that fit; strict accepts the bignum form.
     test "accepts bignum that fits in uint64 (§3.4.3 SHOULD-prefer-integer)" do
       assert CBOR.decode(<<0xC2, 0x41, 0x05>>, strict: true) == {:ok, 5, ""}
-    end
-
-    # RFC 8949 §3.4.1 requires tag 0 to be a full date-time. The v1.x
-    # compatibility chain decodes date-only strings as Date.
-    test "tag 0 + date-only string decodes as Date via fallback chain" do
-      encoded = <<0xC0, 0x6A, "2024-01-01">>
-      assert CBOR.decode(encoded, strict: true) == {:ok, ~D[2024-01-01], ""}
-    end
-
-    # 0xc0 = tag 0; 0x05 = integer 5. `DateTime.from_iso8601(5)` raises
-    # FunctionClauseError → public rescue labels it `:malformed_header`.
-    # No typed `:invalid_tag` reason for tag 0 content validation.
-    test "tag 0 + non-string content surfaces as :malformed_header" do
-      assert CBOR.decode(<<0xC0, 0x05>>, strict: true) ==
-               {:error, {:not_well_formed, :malformed_header}}
     end
   end
 
@@ -675,8 +708,14 @@ defmodule CBOR.OptionsTest do
       end
     end
 
-    # Empty input would otherwise FCE through `header/1` and surface as
-    # :malformed_header — confirms validation gates early.
+    test "rejects options that are not a list" do
+      assert_raise ArgumentError, ~r/must be a keyword list, got: %\{\}/, fn ->
+        CBOR.decode(<<0x05>>, %{})
+      end
+    end
+
+    # Empty input would otherwise surface as :truncated — confirms
+    # validation gates early.
     test "validation runs before any decode work (smoke: bad option fires on empty input)" do
       assert_raise ArgumentError, ~r/:on_duplicate_key/, fn ->
         CBOR.decode(<<>>, on_duplicate_key: :bogus)

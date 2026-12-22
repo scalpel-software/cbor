@@ -14,18 +14,28 @@ defmodule CBOR.Decoder do
     decode_value(binary, ctx)
   end
 
+  def decode(_binary, opts) do
+    raise ArgumentError, "CBOR.decode options must be a keyword list, got: #{inspect(opts)}"
+  end
+
   defp build_context(opts) do
     validate_decode_options!(opts)
+    strict = Keyword.get(opts, :strict, false)
 
     %{
       tag_decoders: build_decoder_map(Keyword.get(opts, :tag_decoders, [])),
       decode_epoch_time: Keyword.get(opts, :decode_epoch_time, true),
-      on_duplicate_key: Keyword.get(opts, :on_duplicate_key, :last_wins),
-      strict: Keyword.get(opts, :strict, false),
+      on_duplicate_key: Keyword.get(opts, :on_duplicate_key, default_duplicate_policy(strict)),
+      strict: strict,
       max_depth: Keyword.get(opts, :max_depth, 256),
       depth: 0
     }
   end
+
+  # A map with duplicate keys is not valid CBOR (RFC 8949 §5.6), so strict
+  # mode rejects it unless the caller explicitly picks another policy.
+  defp default_duplicate_policy(true), do: :error
+  defp default_duplicate_policy(false), do: :last_wins
 
   # Validates option *names* and *value types/shapes*. Caller-bug failures
   # (typo in key name, wrong-type value) raise `ArgumentError` rather than
@@ -125,8 +135,8 @@ defmodule CBOR.Decoder do
   end
 
   # Strict mode: indefinite-length on major types 0/1/6 is not well-formed
-  # (RFC 8949 Appendix F subkind 5). Lenient mode falls through to a
-  # CaseClauseError (preserved for backward compatibility).
+  # (RFC 8949 Appendix F subkind 5). Lenient mode reports the generic
+  # `:malformed` reason for these and for stray break codes.
   defp decode_value(_binary, {mt, :indefinite, _rest}, %{strict: true}) when mt in [0, 1, 6] do
     throw({:cbor_not_well_formed, :indefinite_length_not_allowed})
   end
@@ -139,10 +149,11 @@ defmodule CBOR.Decoder do
 
   defp decode_value(_binary, {mt, :indefinite, rest}, ctx) do
     case mt do
-      2 -> mark_as_bytes(decode_string_indefinite(rest, 2, []))
-      3 -> decode_string_indefinite(rest, 3, [])
+      2 -> decode_bytes_indefinite(rest)
+      3 -> decode_text_indefinite(rest, ctx)
       4 -> decode_array_indefinite(rest, ctx, [])
       5 -> decode_map_indefinite(rest, ctx, %{})
+      _ -> throw({:cbor_not_well_formed, :malformed})
     end
   end
 
@@ -151,10 +162,10 @@ defmodule CBOR.Decoder do
       0 -> {value, rest}
       1 -> {-value - 1, rest}
       2 -> mark_as_bytes(decode_string(rest, value))
-      3 -> decode_string(rest, value)
+      3 -> mark_as_text(decode_string(rest, value), ctx)
       4 -> decode_array(value, rest, ctx)
       5 -> decode_map(value, rest, ctx)
-      6 -> decode_other(value, decode_value(rest, ctx), ctx)
+      6 -> decode_tagged(value, rest, ctx)
       7 -> decode_float(bin, value, rest, ctx)
     end
   end
@@ -183,15 +194,43 @@ defmodule CBOR.Decoder do
     {mt, :indefinite, rest}
   end
 
-  defp decode_string(rest, len) do
-    <<value::binary-size(^len), new_rest::binary>> = rest
-    {value, new_rest}
+  # Additional-info values 28-30 are reserved (RFC 8949 §3).
+  defp header(<<_mt::size(3), info::size(5), _rest::binary>>) when info in 28..30 do
+    throw({:cbor_not_well_formed, :malformed_header})
   end
 
-  defp decode_string_indefinite(rest, actmt, acc) do
+  # Nothing left to read, or the header's argument bytes are cut off.
+  defp header(_binary), do: throw({:cbor_not_well_formed, :truncated})
+
+  defp decode_string(rest, len) do
+    case rest do
+      <<value::binary-size(^len), new_rest::binary>> -> {value, new_rest}
+      _ -> throw({:cbor_not_well_formed, :truncated})
+    end
+  end
+
+  defp decode_bytes_indefinite(rest) do
+    {chunks, new_rest} = decode_chunks(rest, 2, [])
+    mark_as_bytes({Enum.join(chunks), new_rest})
+  end
+
+  # RFC 8949 §3.2.3: a character must not be split across chunks, so strict
+  # mode validates each chunk. Lenient mode only needs the joined text to
+  # be valid.
+  defp decode_text_indefinite(rest, ctx) do
+    {chunks, new_rest} = decode_chunks(rest, 3, [])
+
+    if ctx.strict and not Enum.all?(chunks, &String.valid?/1) do
+      throw(:cbor_invalid_utf8)
+    end
+
+    mark_as_text({Enum.join(chunks), new_rest}, ctx)
+  end
+
+  defp decode_chunks(rest, actmt, acc) do
     case header(rest) do
       {7, :indefinite, new_rest} ->
-        {Enum.join(Enum.reverse(acc)), new_rest}
+        {Enum.reverse(acc), new_rest}
 
       # RFC 8949 §3.2.3 / Appendix F subkind 5: chunks inside an
       # indefinite-length string must themselves be definite-length.
@@ -199,12 +238,28 @@ defmodule CBOR.Decoder do
         throw({:cbor_not_well_formed, :nested_indefinite_string})
 
       {^actmt, len, mid_rest} when is_integer(len) ->
-        <<value::binary-size(^len), new_rest::binary>> = mid_rest
-        decode_string_indefinite(new_rest, actmt, [value | acc])
+        {value, new_rest} = decode_string(mid_rest, len)
+        decode_chunks(new_rest, actmt, [value | acc])
+
+      # A chunk of any other major type.
+      _ ->
+        throw({:cbor_not_well_formed, :malformed})
     end
   end
 
   defp mark_as_bytes({x, rest}), do: {%CBOR.Tag{tag: :bytes, value: x}, rest}
+
+  # Text strings must be valid UTF-8 (RFC 8949 §3.1). Strict mode rejects
+  # invalid text. Lenient mode returns it as `:bytes`: 1.x encoded raw
+  # binaries as text, so this keeps that data readable, and it re-encodes
+  # as valid CBOR.
+  defp mark_as_text({value, rest}, ctx) do
+    cond do
+      String.valid?(value) -> {value, rest}
+      ctx.strict -> throw(:cbor_invalid_utf8)
+      true -> mark_as_bytes({value, rest})
+    end
+  end
 
   defp decode_array(0, rest, _ctx), do: {[], rest}
   defp decode_array(len, rest, ctx), do: decode_array(len, [], rest, ctx)
@@ -313,7 +368,33 @@ defmodule CBOR.Decoder do
     {%CBOR.Tag{tag: :simple, value: value}, rest}
   end
 
-  defp decode_other(value, {inner, rest}, ctx), do: {decode_tag(value, inner, ctx), rest}
+  defp decode_tagged(tag, rest, ctx) do
+    {inner, new_rest} = decode_value(rest, ctx)
+    reject_text_as_bytes!(tag, inner, rest)
+    {decode_tag(tag, inner, ctx), new_rest}
+  end
+
+  # Lenient mode returns invalid UTF-8 text as `:bytes` (`mark_as_text/2`).
+  # Tags 2, 3 and 24 give byte strings a meaning, so accepting that
+  # fallback here would reinterpret text as a bignum or as embedded CBOR.
+  # Wrapping isn't an option either: the wrapped term would re-encode as a
+  # genuine byte string and decode to something else.
+  defp reject_text_as_bytes!(tag, %CBOR.Tag{tag: :bytes}, wire) when tag in [2, 3, 24] do
+    if text_on_wire?(wire) do
+      throw({:cbor_invalid_tag, tag, :non_byte_string_content})
+    end
+  end
+
+  defp reject_text_as_bytes!(_tag, _inner, _wire), do: :ok
+
+  # Looks through tag 55799, which `decode_tag/3` strips.
+  defp text_on_wire?(wire) do
+    case header(wire) do
+      {3, _, _} -> true
+      {6, 55_799, rest} -> text_on_wire?(rest)
+      _ -> false
+    end
+  end
 
   defp decode_non_finite(0, 0), do: %CBOR.Tag{tag: :float, value: :inf}
   defp decode_non_finite(1, 0), do: %CBOR.Tag{tag: :float, value: :"-inf"}
@@ -327,7 +408,20 @@ defmodule CBOR.Decoder do
     value * 5_192_296_858_534_827_628_530_496_329_220_096.0
   end
 
-  defp decode_tag(0, value, _ctx), do: decode_datetime(value)
+  # Strict mode: tag 0 content must be a full RFC 3339 date-time
+  # (RFC 8949 §3.4.1). The bare dates and times that this library has
+  # emitted under tag 0 are only read in lenient mode.
+  defp decode_tag(0, value, %{strict: true}) do
+    with true <- rfc3339_date_time?(value),
+         {:ok, datetime, offset_seconds} <- DateTime.from_iso8601(value) do
+      with_offset(datetime, offset_seconds)
+    else
+      _ -> throw({:cbor_invalid_tag, 0, :not_rfc3339_date_time})
+    end
+  end
+
+  # Non-string content falls through to the generic `%CBOR.Tag{}` wrapper.
+  defp decode_tag(0, value, _ctx) when is_binary(value), do: decode_datetime(value)
 
   defp decode_tag(1, value, %{decode_epoch_time: false}), do: %CBOR.Tag{tag: 1, value: value}
 
@@ -338,18 +432,19 @@ defmodule CBOR.Decoder do
     end
   end
 
+  # Rounds rather than truncates: 1.001 * 1_000_000 is 1000999.9999999999.
   # Sub-microsecond precision is lost: `DateTime` stores microseconds, and
   # for epochs of "modern" magnitude (≥10^9 s) the float's own ULP is already
   # ≥250 ns, so finer granularity would not survive the round-trip anyway.
   defp decode_tag(1, value, _ctx) when is_float(value) do
-    case DateTime.from_unix(trunc(value * 1_000_000), :microsecond) do
+    case DateTime.from_unix(round(value * 1_000_000), :microsecond) do
       {:ok, dt} -> dt
       {:error, _} -> %CBOR.Tag{tag: 1, value: value}
     end
   rescue
     # `value * 1_000_000` overflows for finite floats near the double max,
     # raising either ArithmeticError (on the multiply) or ArgumentError
-    # (on `trunc(±∞)`). Fall back to the wrapped tag rather than crashing.
+    # (on `round(±∞)`). Fall back to the wrapped tag rather than crashing.
     _ in [ArithmeticError, ArgumentError] -> %CBOR.Tag{tag: 1, value: value}
   end
 
@@ -409,7 +504,19 @@ defmodule CBOR.Decoder do
   # Tag 55799 — self-described CBOR (RFC 8949 §3.4.6); strip the marker.
   defp decode_tag(55_799, value, _ctx), do: value
 
-  defp decode_tag(tag, value, ctx) do
+  # Tag 24 — encoded CBOR data item. Content must be a byte string
+  # (RFC 8949 §3.4.5.1), in lenient mode too: the encoder auto-wraps any
+  # other tag 24 content, so a `%CBOR.Tag{tag: 24, value: 5}` would come
+  # back from a round trip as a different term.
+  defp decode_tag(24, %CBOR.Tag{tag: :bytes} = value, ctx), do: decode_registered_tag(24, value, ctx)
+
+  defp decode_tag(24, _value, _ctx) do
+    throw({:cbor_invalid_tag, 24, :non_byte_string_content})
+  end
+
+  defp decode_tag(tag, value, ctx), do: decode_registered_tag(tag, value, ctx)
+
+  defp decode_registered_tag(tag, value, ctx) do
     case Map.get(ctx.tag_decoders, tag) do
       nil ->
         maybe_validate_tag_24_strict!(tag, value, ctx)
@@ -433,14 +540,22 @@ defmodule CBOR.Decoder do
     case EncodedCBOR.decode(value, ctx_to_opts(ctx)) do
       {:ok, _decoded} -> :ok
       {:error, reason} -> throw({:cbor_invalid_tag, 24, reason})
-      :error -> throw({:cbor_invalid_tag, 24, :non_byte_string_content})
     end
   end
 
   defp maybe_validate_tag_24_strict!(_tag, _value, _ctx), do: :ok
 
-  defp decode_bignum(_tag, %CBOR.Tag{tag: :bytes, value: bytes}, _ctx, finalize) when is_binary(bytes) do
-    finalize.(bignum_from_bytes(bytes))
+  # The VM caps integer size, so a large enough payload has no integer
+  # representation. That is a limit of this runtime and not a fault in the
+  # input, so both modes keep the wrapped tag, as tag 1 does when out of range.
+  defp decode_bignum(tag, %CBOR.Tag{tag: :bytes, value: bytes} = value, _ctx, finalize) when is_binary(bytes) do
+    case bignum_from_bytes(bytes) do
+      {:ok, integer} -> finalize.(integer)
+      :error -> %CBOR.Tag{tag: tag, value: value}
+    end
+  rescue
+    # Tag 3's `-n - 1` can need one more bit than the largest integer allows.
+    SystemLimitError -> %CBOR.Tag{tag: tag, value: value}
   end
 
   defp decode_bignum(tag, _value, %{strict: true}, _finalize) do
@@ -493,8 +608,11 @@ defmodule CBOR.Decoder do
 
   defp bignum_from_bytes(bytes) do
     size = byte_size(bytes)
-    <<res::unsigned-integer-size(^size)-unit(8)>> = bytes
-    res
+
+    case bytes do
+      <<res::unsigned-integer-size(^size)-unit(8)>> -> {:ok, res}
+      _ -> :error
+    end
   end
 
   # Convert days-since-1970-01-01 to a Date in O(1). Howard Hinnant's
@@ -523,18 +641,25 @@ defmodule CBOR.Decoder do
     Date.new!(y, m, d)
   end
 
+  # `DateTime.from_iso8601/1` accepts ISO 8601 forms that tag 0 does not
+  # allow (a space separator, `+0500`, a decimal comma, signed years).
+  # RFC 8949 §3.4.1 refines RFC 3339 with RFC 4287 §3.3, which also
+  # requires an uppercase `T` and `Z`.
+  defp rfc3339_date_time?(value) when is_binary(value) do
+    String.match?(value, ~r/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})\z/)
+  end
+
+  defp rfc3339_date_time?(_value), do: false
+
   defp decode_datetime(value) do
     case DateTime.from_iso8601(value) do
-      {:ok, datetime, 0} ->
-        datetime
-
-      {:ok, utc_datetime, offset_seconds} ->
-        rebuild_with_offset(utc_datetime, offset_seconds)
-
-      {:error, _reason} ->
-        decode_date(value)
+      {:ok, datetime, offset_seconds} -> with_offset(datetime, offset_seconds)
+      {:error, _reason} -> decode_date(value)
     end
   end
+
+  defp with_offset(datetime, 0), do: datetime
+  defp with_offset(datetime, offset_seconds), do: rebuild_with_offset(datetime, offset_seconds)
 
   # RFC 8949 §3.4.1 / RFC 3339 §5.6: tag 0 wire format includes the
   # time-offset, which carries presentation context. Constructing the
@@ -543,7 +668,7 @@ defmodule CBOR.Decoder do
   # inter-zone conversions (DST, historical changes), not for representing
   # a fixed-offset DateTime.
   defp rebuild_with_offset(utc_datetime, offset_seconds) do
-    local_datetime = DateTime.add(utc_datetime, offset_seconds, :second)
+    local_datetime = DateTime.shift(utc_datetime, second: offset_seconds)
     zone = format_offset_zone(offset_seconds)
 
     %{

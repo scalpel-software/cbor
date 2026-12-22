@@ -103,8 +103,19 @@ defmodule CBOR do
       rejected after the deterministic key sort. The error message
       names both colliding Elixir keys so the input bug can be fixed
       at the call site.
-    - `%CBOR.Tag{tag: :simple, value: v}` with `v` in `24..31` —
-      reserved per RFC 8949 §3.3 (Appendix F subkind 2).
+    - `MapSet` with two members that encode to identical bytes, for the
+      same reason.
+    - Binary that is not valid UTF-8. Plain binaries encode as CBOR text
+      strings, so wrap raw bytes (hashes, keys, images) as
+      `%CBOR.Tag{tag: :bytes, value: binary}`. Wrap them even if they
+      might happen to be valid UTF-8: those would encode as text without
+      an error.
+    - `%CBOR.Tag{tag: :simple, value: v}` with `v` in `24..31` (reserved
+      per RFC 8949 §3.3, Appendix F subkind 2) or outside `0..255`.
+    - `%CBOR.Tag{tag: :float, value: v}` with `v` other than `:inf`,
+      `:"-inf"` or `:nan`.
+    - `%CBOR.Tag{}` whose tag is neither an integer in `0..2^64-1` nor one
+      of `:bytes`, `:float`, `:simple`.
 
   """
   @spec encode(any()) :: binary()
@@ -112,6 +123,26 @@ defmodule CBOR do
 
   @doc """
   Converts a CBOR encoded binary into native elixir data structures
+
+  Returns `{:ok, value, rest}`, where `rest` is whatever follows the first
+  data item, or `{:error, reason}`.
+
+  ## Options
+
+  - `:strict` (default `false`) - reject malformed CBOR with typed errors,
+    along with text that is not valid UTF-8, duplicate map keys, and
+    invalid content in tags 0, 2, 3, 24 and 32. The README lists what
+    strict mode does not check.
+  - `:on_duplicate_key` - `:last_wins`, `:first_wins` or `:error`.
+    Defaults to `:error` when `strict: true`, otherwise `:last_wins`.
+  - `:max_depth` (default `256`) - the longest allowed chain of nested data
+    items. Each container, tag and leaf value counts as one level.
+  - `:decode_epoch_time` (default `true`) - decode tag 1 to `DateTime`.
+    When `false`, tag 1 stays a `%CBOR.Tag{}`.
+  - `:tag_decoders` (default `[]`) - modules implementing
+    `CBOR.TagDecoder`, for tags this library does not handle itself.
+
+  Invalid options raise `ArgumentError`.
 
   ## Examples
 
@@ -127,14 +158,17 @@ defmodule CBOR do
   Malformed input returns a typed error per `t:decode_error/0`:
 
       iex> CBOR.decode(<<>>)
-      {:error, {:not_well_formed, :malformed_header}}
+      {:error, {:not_well_formed, :truncated}}
 
   """
   @typedoc """
-  Reasons emitted with `{:not_well_formed, _}`. RFC 8949 App. F well-formedness
-  violations and the three BEAM-class catch-alls (`:malformed_header`,
-  `:truncated`, `:malformed`) the public rescue translates from internal
-  parser exceptions.
+  Reasons emitted with `{:not_well_formed, _}` for RFC 8949 App. F
+  well-formedness violations.
+
+  `:truncated` means the input ended before the data item did (including
+  empty input), so a stream reader can wait for more bytes.
+  `:malformed_header` means a reserved additional-info value (28-30).
+  `:malformed` covers violations without a more specific reason.
   """
   @type not_well_formed_reason ::
           :malformed_header
@@ -147,15 +181,15 @@ defmodule CBOR do
 
   @typedoc """
   Reasons emitted with `{:invalid_tag, tag, _}` for built-in tag content
-  validation failures. The `{:not_well_formed, _}` variant nests the
-  inner reason for tag 24 strict-mode validation, where the outer tag's
-  spec violation is "byte string did not contain well-formed CBOR".
+  validation failures. Strict-mode validation of tag 24 nests whichever
+  `t:decode_error/0` the embedded CBOR item produced.
   """
   @type invalid_tag_reason ::
           :non_byte_string_content
+          | :not_rfc3339_date_time
           | :not_uri_reference
           | :trailing_bytes_in_tag_24
-          | {:not_well_formed, not_well_formed_reason()}
+          | decode_error()
 
   @typedoc """
   Shape of the third element in `{:tag_decoder_raised, tag, _}`. A user
@@ -173,6 +207,7 @@ defmodule CBOR do
   """
   @type decode_error ::
           :cannot_decode_non_binary_values
+          | :invalid_utf8
           | {:duplicate_key, term()}
           | {:not_well_formed, not_well_formed_reason()}
           | {:invalid_tag, non_neg_integer(), invalid_tag_reason()}
@@ -185,21 +220,18 @@ defmodule CBOR do
   def decode(binary, opts \\ []) do
     perform_decoding(binary, opts)
   rescue
-    # `header/1` had no clause that matched — empty input, or reserved
-    # additional-info values 28-30.
-    FunctionClauseError -> {:error, {:not_well_formed, :malformed_header}}
-    # `<<value::binary-size(len), …>> = rest` failed: the declared length
-    # overran the available bytes.
-    MatchError -> {:error, {:not_well_formed, :truncated}}
-    # Catch-all for shapes the parser doesn't accept (lenient indefinite
-    # on mt 0/1/6/7, stray break code, lenient tag 2 with non-byte content).
-    CaseClauseError -> {:error, {:not_well_formed, :malformed}}
+    # Backstop only. The parser throws a typed reason for every malformed
+    # input it knows about; this keeps an unforeseen one from crashing a
+    # caller that is decoding untrusted bytes.
+    _ in [FunctionClauseError, MatchError, CaseClauseError] ->
+      {:error, {:not_well_formed, :malformed}}
   end
 
   defp perform_decoding(binary, opts) when is_binary(binary) do
     {value, rest} = CBOR.Decoder.decode(binary, opts)
     {:ok, value, rest}
   catch
+    :cbor_invalid_utf8 -> {:error, :invalid_utf8}
     {:cbor_duplicate_key, key} -> {:error, {:duplicate_key, key}}
     {:cbor_not_well_formed, reason} -> {:error, {:not_well_formed, reason}}
     {:cbor_invalid_tag, tag, reason} -> {:error, {:invalid_tag, tag, reason}}
@@ -229,6 +261,8 @@ defmodule CBOR do
   @spec format_error(decode_error()) :: String.t()
   def format_error(:cannot_decode_non_binary_values), do: "CBOR.decode/2 expects a binary input"
 
+  def format_error(:invalid_utf8), do: "CBOR text string was not valid UTF-8 (RFC 8949 §3.1)"
+
   def format_error({:duplicate_key, key}),
     do: "CBOR map contained a duplicate key (option `on_duplicate_key: :error`): #{inspect(key)}"
 
@@ -243,8 +277,11 @@ defmodule CBOR do
   def format_error({:invalid_tag, 24, {:not_well_formed, reason}}),
     do: "CBOR tag 24 inner content was not well-formed CBOR (RFC 8949 §3.4.5.1): " <> not_well_formed_message(reason)
 
-  def format_error({:invalid_tag, 24, inner}) when is_tuple(inner),
+  def format_error({:invalid_tag, 24, inner}),
     do: "CBOR tag 24 inner decode failed (RFC 8949 §3.4.5.1): " <> format_error(inner)
+
+  def format_error({:invalid_tag, tag, :not_rfc3339_date_time}),
+    do: "CBOR tag #{tag} content was not a full RFC 3339 date-time (RFC 8949 §3.4.1)"
 
   def format_error({:invalid_tag, tag, :non_byte_string_content}),
     do: "CBOR tag #{tag} content was not a byte string (RFC 8949 §3.4.3)"
@@ -275,7 +312,7 @@ defmodule CBOR do
   def format_error(other), do: "CBOR error: #{inspect(other)}"
 
   defp not_well_formed_message(:malformed_header),
-    do: "had a malformed initial byte (empty input or reserved additional-info value)"
+    do: "had a malformed initial byte (reserved additional-info value 28-30, RFC 8949 §3)"
 
   defp not_well_formed_message(:truncated), do: "ended mid-data-item (truncated)"
 

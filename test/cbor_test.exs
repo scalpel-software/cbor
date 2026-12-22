@@ -44,6 +44,23 @@ defmodule CBORTest do
                "CBOR tag 32 content was not a valid URI reference (RFC 8949 §3.4.5.3)"
     end
 
+    test ":invalid_utf8" do
+      assert CBOR.format_error(:invalid_utf8) ==
+               "CBOR text string was not valid UTF-8 (RFC 8949 §3.1)"
+    end
+
+    test "{:invalid_tag, _, :not_rfc3339_date_time}" do
+      assert CBOR.format_error({:invalid_tag, 0, :not_rfc3339_date_time}) ==
+               "CBOR tag 0 content was not a full RFC 3339 date-time (RFC 8949 §3.4.1)"
+    end
+
+    # 0xd8 0x18 = tag 24; 0x42 = bytes(2) holding text(1) with invalid UTF-8.
+    test "tag 24 renders the inner error, whatever its shape" do
+      assert {:error, reason} = CBOR.decode(<<0xD8, 0x18, 0x42, 0x61, 0xFF>>, strict: true)
+      assert reason == {:invalid_tag, 24, :invalid_utf8}
+      assert CBOR.format_error(reason) =~ "not valid UTF-8"
+    end
+
     test "{:tag_decoder_raised, _, {:raise, exception}}" do
       msg = CBOR.format_error({:tag_decoder_raised, 99, {:raise, %RuntimeError{message: "boom"}}})
       assert msg =~ "tag 99"

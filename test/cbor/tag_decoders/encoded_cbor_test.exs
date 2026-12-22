@@ -27,15 +27,31 @@ defmodule CBOR.TagDecoders.EncodedCBORTest do
     # wrapper is decoded in an inner `decode_value` call whose bumped ctx
     # doesn't propagate back, so it isn't subtracted — only the tag wrapper
     # counts. With max_depth: 4, inner gets 4 - 1 = 3 — too few for a 6-deep
-    # chain, so the inner decode hits the limit. EncodedCBOR returns :error
-    # and the wrapped form falls through.
+    # chain, so the inner decode hits the limit, which surfaces even in
+    # lenient mode because the caller asked for it.
     test "tag 24 inner decode inherits the outer max_depth budget" do
       inner_term = [[[[[1]]]]]
       inner_encoded = CBOR.encode(inner_term)
       outer_encoded = <<0xD8, 0x18, 0x40 + byte_size(inner_encoded)>> <> inner_encoded
-      result = CBOR.decode(outer_encoded, tag_decoders: [EncodedCBOR], max_depth: 4)
 
-      assert match?({:ok, %CBOR.Tag{tag: 24}, ""}, result)
+      assert CBOR.decode(outer_encoded, tag_decoders: [EncodedCBOR], max_depth: 4) ==
+               {:error, {:tag_decoder_failed, 24, {:max_depth_exceeded, 3}}}
+    end
+
+    # Inner: map(2) with "a" twice.
+    test "an inner duplicate key surfaces in lenient mode with on_duplicate_key: :error" do
+      encoded = <<0xD8, 0x18, 0x47, 0xA2, 0x61, ?a, 1, 0x61, ?a, 2>>
+
+      assert CBOR.decode(encoded, tag_decoders: [EncodedCBOR], on_duplicate_key: :error) ==
+               {:error, {:tag_decoder_failed, 24, {:duplicate_key, "a"}}}
+    end
+
+    test "a duplicate key two tag-24 levels down also surfaces" do
+      inner = <<0xD8, 0x18, 0x47, 0xA2, 0x61, ?a, 1, 0x61, ?a, 2>>
+      encoded = <<0xD8, 0x18, 0x40 + byte_size(inner)>> <> inner
+
+      assert CBOR.decode(encoded, tag_decoders: [EncodedCBOR], on_duplicate_key: :error) ==
+               {:error, {:tag_decoder_failed, 24, {:tag_decoder_failed, 24, {:duplicate_key, "a"}}}}
     end
 
     test "tag 24 inner decode succeeds when the outer budget is sufficient" do
@@ -77,11 +93,12 @@ defmodule CBOR.TagDecoders.EncodedCBORTest do
     end
 
     # 0xd8 0x18 = tag 24; 0x05 = integer 5 (not a byte string)
-    test "tag 24 wrapping a non-byte-string content falls back to %CBOR.Tag" do
+    test "tag 24 wrapping a non-byte-string content is rejected in both modes" do
       encoded = <<0xD8, 0x18, 0x05>>
+      expected = {:error, {:invalid_tag, 24, :non_byte_string_content}}
 
-      assert CBOR.decode(encoded, tag_decoders: [EncodedCBOR]) ==
-               {:ok, %CBOR.Tag{tag: 24, value: 5}, ""}
+      assert CBOR.decode(encoded, tag_decoders: [EncodedCBOR]) == expected
+      assert CBOR.decode(encoded, tag_decoders: [EncodedCBOR], strict: true) == expected
     end
 
     # 0xd8 0x18 = tag 24; 0x42 = byte string of length 2; 0x01 0x02 = trailing.

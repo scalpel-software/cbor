@@ -24,8 +24,22 @@ defimpl CBOR.Encoder, for: Atom do
   def encode_into(v, acc), do: CBOR.Utils.encode_string(3, Atom.to_string(v), acc)
 end
 
+# Elixir uses one type for text and raw bytes; CBOR has two. A plain binary
+# encodes as text (major type 3), which must be valid UTF-8 (RFC 8949 §3.1),
+# so anything else has to be marked as bytes by the caller. Encoding invalid
+# text as bytes automatically would make the wire type depend on the data.
 defimpl CBOR.Encoder, for: BitString do
-  def encode_into(s, acc), do: CBOR.Utils.encode_string(3, s, acc)
+  def encode_into(s, acc) do
+    if is_binary(s) and String.valid?(s) do
+      CBOR.Utils.encode_string(3, s, acc)
+    else
+      # The content is left out of the message: raw binaries are often keys
+      # or hashes, and exception messages end up in logs.
+      raise ArgumentError,
+            "cannot encode a #{bit_size(s)}-bit binary as a CBOR text string: it is not valid UTF-8 (RFC 8949 §3.1). " <>
+              "Wrap raw bytes as %CBOR.Tag{tag: :bytes, value: binary}"
+    end
+  end
 end
 
 defimpl CBOR.Encoder, for: CBOR.Tag do
@@ -43,6 +57,11 @@ defimpl CBOR.Encoder, for: CBOR.Tag do
 
   def encode_into(%CBOR.Tag{tag: :float, value: :nan}, acc) do
     <<acc::binary, 0xF9, 0x7E, 0>>
+  end
+
+  def encode_into(%CBOR.Tag{tag: :float, value: val}, _acc) do
+    raise ArgumentError,
+          "%CBOR.Tag{tag: :float} only holds :inf, :\"-inf\" or :nan; encode other floats directly. Got: #{inspect(val)}"
   end
 
   # RFC 8949 §3.3: simple values 24..31 are reserved. The two-byte form
@@ -83,17 +102,52 @@ defimpl CBOR.Encoder, for: CBOR.Tag do
     CBOR.Utils.encode_string(2, inner_bytes, CBOR.Utils.encode_head(6, 24, acc))
   end
 
-  def encode_into(%CBOR.Tag{tag: tag, value: val}, acc) do
+  def encode_into(%CBOR.Tag{tag: tag, value: val}, acc) when is_integer(tag) and tag >= 0 and tag < 0x10000000000000000 do
     CBOR.Encoder.encode_into(val, CBOR.Utils.encode_head(6, tag, acc))
+  end
+
+  # Without this clause a negative tag number would be truncated to five
+  # bits and emitted as a malformed header.
+  def encode_into(%CBOR.Tag{tag: tag}, _acc) do
+    raise ArgumentError,
+          "CBOR tag must be an integer in 0..18446744073709551615 (RFC 8949 §3.4), " <>
+            "or one of :bytes, :float, :simple; got #{inspect(tag)}"
   end
 end
 
+# RFC 8943 defines two date tags. Tag 1004 holds an RFC 3339 full-date, whose
+# year is exactly four digits, so dates outside years 0..9999 use tag 100
+# (days since 1970-01-01) instead.
 defimpl CBOR.Encoder, for: Date do
   def encode_into(date, acc) do
+    encode_iso(Date.convert!(date, Calendar.ISO), acc)
+  end
+
+  defp encode_iso(%Date{year: year} = date, acc) when year in 0..9999 do
     CBOR.Encoder.encode_into(
       Date.to_iso8601(date),
       CBOR.Utils.encode_head(6, 1004, acc)
     )
+  end
+
+  defp encode_iso(date, acc) do
+    CBOR.Encoder.encode_into(
+      days_since_epoch(date),
+      CBOR.Utils.encode_head(6, 100, acc)
+    )
+  end
+
+  # Howard Hinnant's closed-form `days_from_civil`, the inverse of
+  # `date_from_days/1` in `CBOR.Decoder`. Years start on March 1 here, so
+  # the leap day falls at the end of the year.
+  # Reference: https://howardhinnant.github.io/date_algorithms.html
+  defp days_since_epoch(%Date{year: year, month: month, day: day}) do
+    y = if month <= 2, do: year - 1, else: year
+    era = Integer.floor_div(y, 400)
+    yoe = y - era * 400
+    doy = div(153 * rem(month + 9, 12) + 2, 5) + day - 1
+    doe = yoe * 365 + div(yoe, 4) - div(yoe, 100) + doy
+    era * 146_097 + doe - 719_468
   end
 end
 
@@ -162,54 +216,35 @@ defimpl CBOR.Encoder, for: Map do
   # consumers, and downstream protocols (COSE, etc.) that need deterministic
   # bytes get them by default.
   def encode_into(map, acc) when map_size(map) < 0x10000000000000000 do
-    concat_pairs(encode_and_sort_pairs!(map), CBOR.Utils.encode_head(5, map_size(map), acc))
+    append_pairs(map, CBOR.Utils.encode_head(5, map_size(map), acc))
   end
 
   # Indefinite-length form (>= 2^64 entries) — unreachable on real Elixir
   # maps, but the same sort + dedup invariants apply if it ever fires.
   def encode_into(map, acc) do
-    concat_pairs(encode_and_sort_pairs!(map), <<acc::binary, 0xBF>>) <> <<0xFF>>
+    append_pairs(map, <<acc::binary, 0xBF>>) <> <<0xFF>>
   end
 
-  defp encode_and_sort_pairs!(map) do
+  defp append_pairs(map, acc) do
     map
     |> Enum.map(fn {k, v} ->
       {CBOR.Encoder.encode_into(k, <<>>), CBOR.Encoder.encode_into(v, <<>>), k}
     end)
-    |> Enum.sort_by(&elem(&1, 0))
-    |> tap(&detect_duplicate_keys!/1)
+    |> CBOR.Utils.append_sorted_unique!("map key", acc)
   end
-
-  defp concat_pairs(pairs, acc) do
-    Enum.reduce(pairs, acc, fn {k, v, _orig}, a ->
-      <<a::binary, k::binary, v::binary>>
-    end)
-  end
-
-  # RFC 8949 §5.6 forbids duplicate keys; §4.2.1 (deterministic encoding)
-  # restates this and §3.1 calls a map with duplicates "not well-formed."
-  # Elixir maps already deduplicate by Elixir term equality, but the encoder
-  # can still produce CBOR-level collisions because multiple distinct Elixir
-  # terms map to the same encoded form: atoms encode as text strings (`:foo`
-  # collides with `"foo"`), tuples and ranges encode as arrays (`{1,2}`
-  # collides with `[1,2]`). Detect on encoded form after sort — adjacent
-  # equal keys in a sorted list is a one-pass scan.
-  defp detect_duplicate_keys!([{enc, _, k1}, {enc, _, k2} | _]) do
-    raise ArgumentError,
-          "duplicate CBOR map key: #{inspect(k1)} and #{inspect(k2)} encode to the same bytes (#{inspect(enc)}). " <>
-            "RFC 8949 §5.6 requires map keys to be unique on the wire; atoms encode as text strings, tuples/ranges as arrays."
-  end
-
-  defp detect_duplicate_keys!([_ | rest]), do: detect_duplicate_keys!(rest)
-  defp detect_duplicate_keys!([]), do: :ok
 end
 
 # MapSet round-trips via tag 258 (cbor-sets-spec) wrapping a CBOR array.
+# Members are sorted and checked for collisions exactly like map keys:
+# `MapSet.to_list/1` order is a VM detail, so emitting it as is would make
+# the output of any term containing a set nondeterministic.
 defimpl CBOR.Encoder, for: MapSet do
   def encode_into(map_set, acc) do
+    head = CBOR.Utils.encode_head(4, MapSet.size(map_set), CBOR.Utils.encode_head(6, 258, acc))
+
     map_set
-    |> MapSet.to_list()
-    |> CBOR.Encoder.encode_into(CBOR.Utils.encode_head(6, 258, acc))
+    |> Enum.map(fn member -> {CBOR.Encoder.encode_into(member, <<>>), <<>>, member} end)
+    |> CBOR.Utils.append_sorted_unique!("set member", head)
   end
 end
 

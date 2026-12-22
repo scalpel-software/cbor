@@ -38,7 +38,7 @@ defmodule CBOR.PropertyTest do
     StreamData.one_of([
       StreamData.integer(),
       StreamData.string(:printable, max_length: 32),
-      StreamData.binary(max_length: 32),
+      StreamData.map(StreamData.binary(max_length: 32), &%CBOR.Tag{tag: :bytes, value: &1}),
       StreamData.constant(nil),
       StreamData.boolean()
     ])
@@ -148,6 +148,30 @@ defmodule CBOR.PropertyTest do
           _ ->
             :ok
         end
+      end
+    end
+  end
+
+  # The property above rarely generates a tag 100 header, so this one targets
+  # it. It checks the encoder's day count against the decoder's inverse across
+  # both date tags, and against the stdlib where both can represent the date.
+  describe "dates" do
+    property "every day count survives decode, encode, decode" do
+      check all(days <- StreamData.integer(-1_000_000_000_000..1_000_000_000_000), max_runs: 5_000) do
+        {:ok, date, ""} = CBOR.decode(CBOR.encode(%CBOR.Tag{tag: 100, value: days}))
+
+        assert %Date{} = date
+        assert CBOR.decode(CBOR.encode(date)) == {:ok, date, ""}
+      end
+    end
+
+    property "tag 100 matches the stdlib across years -9999..9999" do
+      first = Date.diff(Date.new!(-9999, 1, 1), ~D[1970-01-01])
+      last = Date.diff(~D[9999-12-31], ~D[1970-01-01])
+
+      check all(days <- StreamData.integer(first..last), max_runs: 5_000) do
+        assert CBOR.decode(CBOR.encode(%CBOR.Tag{tag: 100, value: days})) ==
+                 {:ok, Date.add(~D[1970-01-01], days), ""}
       end
     end
   end

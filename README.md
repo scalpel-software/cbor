@@ -18,7 +18,7 @@ This library is a fork of the no longer maintained excbor project.
 
 For those migrating from previous versions of this library there are breaking changes that you should be aware of.
 
-The module `Cbor` has been renamed to `CBOR`.
+The module "Cbor" has been renamed to `CBOR`.
 
 CBOR.decode will return a three item tuple of the form `{:ok, decoded, rest}`, instead of returning the decoded object. In the wild there are APIs that concat CBOR objects together. The `rest` variable includes any leftover information from the decoding operation in case you need to decode multiple objects.
 
@@ -26,7 +26,7 @@ Atoms will be encoded/decoded as strings, except for the special case of `:__und
 
 Elixir/Erlang does not have a concept of infinity, negative infinity or NaN. In order to encode or decode these values we will return a struct of the form `%CBOR.Tag{tag: :float, value: (:inf|:"-inf"|:nan)}`
 
-If you want to encode a raw binary value, you can use the `CBOR.Tag` struct with a tag of `:bytes` and the binary as the `:value` field.
+If you want to encode a raw binary value, use the `CBOR.Tag` struct with a tag of `:bytes` and the binary as the `:value` field. See [Text and bytes](#text-and-bytes).
 
 ## Upgrading from 1.x to 2.0
 
@@ -37,23 +37,25 @@ where there's a clean alternative.
 
 ### Encoder changes (wire output may differ)
 
+* Binaries that are **not valid UTF-8 raise `ArgumentError`**. Previously
+  they were emitted as invalid text strings. Wrap raw bytes as
+  `%CBOR.Tag{tag: :bytes, value: binary}`.
 * `Date` encodes as **tag 1004** (RFC 8943 full-date string), not tag 0.
-  The old form was technically invalid CBOR per RFC 8949 §3.4.1.
+  The old form was technically invalid CBOR per RFC 8949 §3.4.1. Dates
+  outside years 0 to 9999 encode as tag 100 (days since 1970-01-01).
 * `MapSet` encodes as **tag 258** (cbor-sets-spec) wrapping a CBOR array,
   preserving set semantics on round-trip. Previously emitted as a bare
-  array.
+  array. Members are sorted by their encoded bytes, like map keys.
 * Floats encode in the **shortest IEEE 754 form** (binary16/32/64) that
   exactly preserves the value (RFC 8949 §4.1). Previously always 64-bit.
 * Map keys are emitted in **bytewise lexicographic order** of their
   encoded form (RFC 8949 §4.2.1) — deterministic by default.
 
-The encoder follows §4.2.1 (map-key sort) and §4.1 (shortest float form)
-but does **not** implement the §4.2.2 rule that integer-valued floats
-must be encoded as integers — `CBOR.encode(1.0)` emits a binary16 float,
-not the integer `1`. Callers that need byte-identical Core Deterministic
-output for COSE/CWT/content-addressed use cases should encode
-integer-valued floats manually as integers before calling
-`CBOR.encode/1`.
+Floats always stay floats: `CBOR.encode(1.0)` emits a binary16 float, not
+the integer `1`. RFC 8949 §4.2.2 leaves that choice to each protocol, and
+this is one of the rules it suggests. If the protocol you are
+implementing asks for whole-number floats to be sent as integers, convert
+them before calling `CBOR.encode/1`.
 
 ### Decoder changes
 
@@ -62,12 +64,34 @@ integer-valued floats manually as integers before calling
   `decode_epoch_time: false` to keep the raw integer/float.
 * New built-in decoders: tag 100 (`Date`), tag 1004 (`Date`), tag 258
   (`MapSet`), tag 55799 (self-described CBOR — strip the marker).
+* **Nesting is limited to 256 levels** by default. Pass a larger
+  `:max_depth` if you have deeper data.
+* Error reasons for malformed input are now typed tuples. See the
+  changelog for the old and new names.
 
 ### Reading 1.x data
 
-The decoder remains backward-compatible with everything 1.x emitted:
-tag 0 + bare-date strings still decode to `Date`, and untagged arrays
-still decode to `List`.
+In the default lenient mode, the decoder reads what 1.x emitted: tag 0
+with a bare date still decodes to `Date`, and untagged arrays still decode
+to `List`. Three cases to know about:
+
+* Raw binaries that 1.x wrote as invalid text strings come back as
+  `%CBOR.Tag{tag: :bytes, value: binary}`.
+* Data nested deeper than 256 levels needs a larger `:max_depth`.
+* Tag 24 around anything other than a byte string is an error.
+
+Strict mode rejects the bare dates and times that 1.x wrote under tag 0.
+
+### Rolling upgrades and rollback
+
+1.x does not know tags 1004 and 258, so a 1.x node reading 2.x output gets
+a wrapped `%CBOR.Tag{}` where it expects a `Date` or a list. There is no
+option to write the 1.x forms. If several nodes or services share CBOR
+data:
+
+1. Upgrade every reader to 2.x before any writer.
+2. Before rolling back, plan for stored or queued data that already
+   contains `Date` or `MapSet` values written by 2.x.
 
 ### Maps with colliding keys
 
@@ -100,10 +124,13 @@ Elixir 1.17 and Erlang/OTP 27 are now required.
 ```elixir
 def deps do
   [
-    {:cbor, "~> 2.0"}
+    {:cbor, "~> 2.0.0-rc2"}
   ]
 end
 ```
+
+2.0 is a release candidate. `"~> 2.0"` does not match pre-releases, so name
+the candidate explicitly until 2.0.0 is out.
 
 ## Usage
 
@@ -128,6 +155,25 @@ iex(2)> CBOR.decode(<<130, 1, 130, 2, 3>>)
 
 Given that Elixir has more available data types than are supported in CBOR, decisions were made so that encoding complex data structures succeed without throwing errors. My thoughts are collected below so you can understand why encoding and decoding of a value does not necessarily return exactly the same value.
 
+### Text and bytes
+
+CBOR has separate types for text and raw bytes. Elixir uses `binary` for
+both, so a plain binary encodes as **text**, and text must be valid UTF-8.
+Wrap anything that isn't text:
+
+```elixir
+CBOR.encode("hello")
+CBOR.encode(%CBOR.Tag{tag: :bytes, value: :crypto.hash(:sha256, data)})
+```
+
+An unwrapped binary that isn't valid UTF-8 raises `ArgumentError`. Don't
+rely on that to catch mistakes, though: some raw bytes happen to be valid
+UTF-8, and those encode as text without an error.
+
+Byte strings decode to the same `%CBOR.Tag{tag: :bytes}` wrapper. If a peer
+sends a text string that isn't valid UTF-8, lenient mode returns it as
+`:bytes` and strict mode returns `{:error, :invalid_utf8}`.
+
 ### Atoms
 
 The only atoms that will be directly encoded are `true`, `false` `nil` and `__undefined__`. Every other atom will be converted to a string before being encoded. We surround undefined with double underscores so that you only encode an undefined value when you clearly intend to do so.
@@ -142,6 +188,8 @@ a list, etc.
 
 `MapSet` round-trips via tag 258 (the [cbor-sets-spec][cbor-sets-spec])
 wrapping a CBOR array. Set semantics are preserved across encode/decode.
+Members are sorted by their encoded bytes, and two members that encode
+identically (`:a` and `"a"`) raise `ArgumentError`, as map keys do.
 
 [cbor-sets-spec]: https://github.com/input-output-hk/cbor-sets-spec
 
@@ -149,14 +197,18 @@ wrapping a CBOR array. Set semantics are preserved across encode/decode.
 
 `Date` encodes as tag 1004 (RFC 8943 full-date string). The decoder also
 accepts the older tag-0-with-bare-date-string form for compatibility with
-data emitted by 1.x of this library.
+data emitted by 1.x of this library, except in strict mode.
+
+A full-date string has exactly four digits for the year, so dates outside
+years 0 to 9999 encode as tag 100 (days since 1970-01-01) instead.
 
 ### Time
 
 CBOR has no IANA-registered tag for time-of-day. `Time` continues to
 encode as tag 0 + ISO 8601 partial-time string — technically out-of-spec
 for tag 0 (which requires a full date-time per RFC 8949 §3.4.1) but
-preserves round-trip behaviour. Strict-mode decoding rejects this form.
+preserves round-trip behaviour. Strict-mode decoding rejects this form, so
+encode a `Time` as a plain string if its reader uses `strict: true`.
 
 ### DateTime
 
@@ -201,8 +253,9 @@ Elixir and erlang have no concept of infinity, negative infinity and NaN. If you
 * `:decode_epoch_time` — `true` (default) auto-decodes tag 1 to
   `DateTime`. Set `false` to receive the raw integer/float wrapped in
   `%CBOR.Tag{tag: 1, value: ...}`.
-* `:on_duplicate_key` — `:last_wins` (default), `:first_wins`, or
-  `:error`. The `:error` option returns `{:error, {:duplicate_key, key}}`.
+* `:on_duplicate_key` — `:last_wins`, `:first_wins`, or `:error`, which
+  returns `{:error, {:duplicate_key, key}}`. Defaults to `:error` with
+  `strict: true` and to `:last_wins` otherwise.
 * `:max_depth` — positive integer, default `256`. Rejects inputs whose
   longest root-to-leaf chain of CBOR data items exceeds this, returning
   `{:error, {:max_depth_exceeded, limit}}`. Each container, tag wrapper,
@@ -212,20 +265,34 @@ Elixir and erlang have no concept of infinity, negative infinity and NaN. If you
 * `:strict` — `false` (default). Set to `true` to reject not-well-formed
   CBOR (per RFC 8949 §3 and Appendix F) as typed errors. Catches
   reserved two-byte simple values, indefinite-length on major types
-  0/1/6, stray break codes, nested indefinite-length string chunks,
-  tag 2/3 with non-byte-string content, tag 32 with non-URI-reference
-  content, and tag 24 inner content that is not exactly one well-formed
-  CBOR data item (RFC 8949 §3.4.5.1).
+  0/1/6, stray break codes, and nested indefinite-length string chunks.
+  It also rejects some CBOR that is well-formed but invalid:
 
-Options are validated up front: unknown option keys, wrong-type values,
-out-of-set values, and non-positive `:max_depth` raise `ArgumentError`
+  - text strings that are not valid UTF-8, including a character split
+    across chunks
+  - duplicate map keys, unless you set `:on_duplicate_key`
+  - tag 0 content that is not a full RFC 3339 date-time. Leap seconds and
+    the `-00:00` offset are rejected too, because `DateTime` cannot
+    represent them.
+  - tag 2/3 content that is not a byte string
+  - tag 24 content that is not exactly one well-formed CBOR data item
+    (RFC 8949 §3.4.5.1)
+  - tag 32 content that is not a URI reference
+
+  Strict mode does **not** check for non-preferred encodings (integers,
+  bignums or NaNs in longer forms than needed), the order of map keys,
+  duplicate members in tag 258 sets, or the content of tags 1, 100 and
+  1004.
+
+Options are validated up front: options that aren't a list, unknown option
+keys, wrong-type values, out-of-set values, and non-positive `:max_depth` raise `ArgumentError`
 naming the option and its expected shape, rather than surfacing as a
 misleading `{:not_well_formed, _}` decode error.
 
 Example:
 
 ```elixir
-CBOR.decode(bytes, strict: true, on_duplicate_key: :error)
+CBOR.decode(bytes, strict: true, max_depth: 32)
 ```
 
 ### Rendering errors
@@ -302,8 +369,10 @@ CBOR.decode(bytes, tag_decoders: [CBOR.TagDecoders.EncodedCBOR])
 
 The inner decode inherits the outer call's options (`:max_depth`,
 `:strict`, `:on_duplicate_key`, `:tag_decoders`, `:decode_epoch_time`),
-so nested tag-24 wrappers respect the outer depth budget. In strict
-mode, trailing bytes or malformed inner CBOR surface as
+so nested tag-24 wrappers respect the outer depth budget. Exceeding
+`:max_depth`, or a duplicate key under `on_duplicate_key: :error`, surfaces
+as `{:error, {:tag_decoder_failed, 24, reason}}` in both modes. In lenient
+mode, other inner failures leave the item wrapped. In strict mode, trailing bytes or malformed inner CBOR surface as
 `{:error, {:tag_decoder_failed, 24, reason}}`. Strict mode also
 validates the inner content even *without* this decoder registered,
 in which case errors surface as `{:error, {:invalid_tag, 24, reason}}`
@@ -323,11 +392,12 @@ If you need custom handling for one of these tag numbers — for
 example, consuming non-conforming wire data from a legacy peer — there
 are two paths:
 
-1. **Decode normally and post-process.** The library falls back to
-   `%CBOR.Tag{tag: N, value: <content>}` whenever content fails
+1. **Decode normally and post-process.** In lenient mode, the library
+   falls back to `%CBOR.Tag{tag: N, value: <content>}` when content fails
    built-in validation (e.g. tag 1 with a string instead of an epoch
-   number, tag 2 with non-byte-string content). Pattern-match on the
-   wrap and apply the legacy interpretation in your consumer.
+   number, tag 2 with an integer). Pattern-match on the wrap and apply
+   the legacy interpretation in your consumer. The one exception is tag 2
+   or 3 around invalid UTF-8 text, which is an error.
 2. **Use a non-built-in tag for your own data.** CBOR's tag namespace
    is `uint64`; pick something outside the IANA-registered range and
    `CBOR.TagDecoder` gives you full control.
@@ -342,25 +412,23 @@ a 2.x line:
 - The shape of `decode_error()` — variants will not be removed or
   renamed. New variants may be added; pattern-matching consumers
   should include a default clause.
+- `{:not_well_formed, :truncated}` means the input ended before the data
+  item did, including empty input. Stream readers can treat it as "read
+  more bytes".
 - The exception classes `CBOR.encode/1` raises (`Protocol.UndefinedError`,
   `ArgumentError`), as documented in its docstring.
+- How floats are encoded: always as floats, in the shortest form that
+  preserves the value.
 
 **Not stable**:
 
 - Strings returned by `CBOR.format_error/1` are for human consumption.
   Don't pattern-match on them — wording may improve in a patch release.
-- Specific reasons within the strict-mode "documented partial-coverage
-  gaps". Inputs currently surfacing as `:malformed_header` /
-  `:malformed` / `:truncated` (BEAM-class catch-alls translated by the
-  public rescue) may reclassify to typed `{:invalid_tag, _, _}` or
-  more specific `{:not_well_formed, _}` reasons in a future minor as
-  strict-mode coverage grows. The fence tests in `options_test.exs`
-  under `"strict option (documented partial-coverage gaps)"` pin the
-  current boundary; treat the catch-alls as non-final classifications.
-- Encoder wire output may shift if RFC 8949 §4.2.2 (Core Deterministic
-  integer-valued floats as integers) is later implemented. Decoded
-  values still round-trip, but byte-for-byte equivalence with a prior
-  release is not promised.
+- `{:not_well_formed, :malformed}` is a catch-all. Inputs that report it
+  today may get a more specific reason in a later minor release.
+- The gaps in strict mode listed under [Decoder Options](#decoder-options).
+  A later minor release may start rejecting input that strict mode
+  accepts today.
 
 ### Documentation
 

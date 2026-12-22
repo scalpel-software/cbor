@@ -7,9 +7,7 @@ defmodule CBOR.DecoderTest do
   end
 
   test "too little data" do
-    assert_raise(FunctionClauseError, fn ->
-      CBOR.Decoder.decode("") == 1
-    end)
+    assert catch_throw(CBOR.Decoder.decode("")) == {:cbor_not_well_formed, :truncated}
   end
 
   # Tag 100 + uint64 max (2^64 - 1). `Date.add/2` would iterate year-by-year
@@ -464,8 +462,108 @@ defmodule CBOR.DecoderTest do
     assert CBOR.decode(encoded) == {:error, {:not_well_formed, :truncated}}
   end
 
-  test "rejects empty input" do
-    assert CBOR.decode(<<>>) == {:error, {:not_well_formed, :malformed_header}}
+  test "input that ends early is :truncated, wherever the cut falls" do
+    cut_off = [
+      # empty input
+      <<>>,
+      # uint16 header with one of its two argument bytes
+      <<0x19, 0x01>>,
+      # array(2) with one element
+      <<0x82, 0x01>>,
+      # map(1) with a key and no value
+      <<0xA1, 0x01>>,
+      # tag 1 with no content
+      <<0xC1>>,
+      # text(3) with two bytes
+      <<0x63, "ab">>,
+      # indefinite byte string, text string, array and map with no break
+      <<0x5F, 0x41, 0x01>>,
+      <<0x7F, 0x61, ?a>>,
+      <<0x9F, 0x01>>,
+      <<0xBF, 0x01, 0x02>>
+    ]
+
+    for bytes <- cut_off, strict <- [false, true] do
+      assert CBOR.decode(bytes, strict: strict) == {:error, {:not_well_formed, :truncated}},
+             "expected #{inspect(bytes)} (strict: #{strict}) to be :truncated"
+    end
+  end
+
+  # 0x5F = indefinite byte string; 0x61 ?a = text chunk
+  test "a chunk of the wrong major type is :malformed" do
+    assert CBOR.decode(<<0x5F, 0x61, ?a, 0xFF>>) == {:error, {:not_well_formed, :malformed}}
+  end
+
+  describe "invalid UTF-8 in text strings" do
+    test "lenient returns a :bytes tag that re-encodes as a valid byte string" do
+      bytes_tag = %CBOR.Tag{tag: :bytes, value: <<0xFF>>}
+
+      assert CBOR.decode(<<0x61, 0xFF>>) == {:ok, bytes_tag, ""}
+      assert CBOR.decode(CBOR.encode(bytes_tag)) == {:ok, bytes_tag, ""}
+    end
+
+    test "strict rejects it, at the top level and nested" do
+      assert CBOR.decode(<<0x61, 0xFF>>, strict: true) == {:error, :invalid_utf8}
+      assert CBOR.decode(<<0x81, 0x61, 0xFF>>, strict: true) == {:error, :invalid_utf8}
+    end
+
+    # "é" is <<0xC3, 0xA9>>, split here across two one-byte chunks (§3.2.3).
+    test "a character split across chunks is joined in lenient and rejected in strict" do
+      encoded = <<0x7F, 0x61, 0xC3, 0x61, 0xA9, 0xFF>>
+
+      assert CBOR.decode(encoded) == {:ok, "é", ""}
+      assert CBOR.decode(encoded, strict: true) == {:error, :invalid_utf8}
+    end
+
+    # Without the check, lenient's :bytes fallback would turn text into a
+    # bignum (tags 2 and 3) or into embedded CBOR (tag 24).
+    test "is never treated as the byte string of tag 2, 3 or 24" do
+      for {tag, head} <- [{2, <<0xC2>>}, {3, <<0xC3>>}, {24, <<0xD8, 24>>}] do
+        expected = {:error, {:invalid_tag, tag, :non_byte_string_content}}
+
+        assert CBOR.decode(head <> <<0x61, 0xFF>>) == expected
+        # Same text behind the self-described marker, tag 55799.
+        assert CBOR.decode(head <> <<0xD9, 0xD9, 0xF7, 0x61, 0xFF>>) == expected
+      end
+    end
+  end
+
+  describe "bignums beyond the VM's integer size limit" do
+    test "stay wrapped and re-encode to the same bytes, in both modes" do
+      payload = :binary.copy(<<0xFF>>, 1_048_576)
+
+      for {tag, head} <- [{2, 0xC2}, {3, 0xC3}], strict <- [false, true] do
+        encoded = <<head, 0x5A, byte_size(payload)::32>> <> payload
+        {:ok, decoded, ""} = CBOR.decode(encoded, strict: strict)
+
+        # `==` inside assert/1 would print a megabyte on failure.
+        assert match?(%CBOR.Tag{tag: ^tag, value: %CBOR.Tag{tag: :bytes}}, decoded)
+        assert :erlang.md5(CBOR.encode(decoded)) == :erlang.md5(encoded)
+      end
+    end
+
+    # Tag 3 computes `-n - 1`, which can need one bit more than `n`, so
+    # sweep payload sizes around 2^22 bits.
+    test "never raise near the limit" do
+      for size <- 524_272..524_296 do
+        encoded = <<0xC3, 0x5A, size::32>> <> :binary.copy(<<0xFF>>, size)
+        assert elem(CBOR.decode(encoded), 0) == :ok
+      end
+    end
+  end
+
+  # 1.001 * 1_000_000 is 1000999.9999999999 in binary64.
+  test "tag 1 floats round to the nearest microsecond" do
+    assert CBOR.decode(<<0xC1, 0xFB, 1.001::float>>) == {:ok, ~U[1970-01-01 00:00:01.001000Z], ""}
+  end
+
+  test "lenient tag 0 with non-string content stays wrapped" do
+    assert CBOR.decode(<<0xC0, 0x05>>) == {:ok, %CBOR.Tag{tag: 0, value: 5}, ""}
+  end
+
+  test "lenient tag 24 with non-byte-string content is rejected" do
+    assert CBOR.decode(<<0xD8, 0x18, 0x05>>) ==
+             {:error, {:invalid_tag, 24, :non_byte_string_content}}
   end
 
   test "rejects a stray break code at the top level (lenient mode)" do

@@ -34,6 +34,13 @@ defmodule CBOR.TagDecoders.EncodedCBOR do
   (the byte string MUST contain exactly one well-formed CBOR data
   item). In lenient mode (default), the same inputs fall back to the
   wrapped form `%CBOR.Tag{tag: 24, value: %CBOR.Tag{tag: :bytes, value: bytes}}`.
+
+  ## Limits the caller asked for
+
+  Violations of `:max_depth` or `on_duplicate_key: :error` inside the
+  wrapped item surface as `{:error, {:tag_decoder_failed, 24, reason}}`
+  in both modes. The `:max_depth` limit in `reason` is the budget left
+  for the inner item, not the outer call's limit.
   """
 
   @behaviour CBOR.TagDecoder
@@ -61,6 +68,12 @@ defmodule CBOR.TagDecoders.EncodedCBOR do
   def decode(_, _), do: :error
 
   defp maybe_strict_error(opts, reason) do
-    if Keyword.get(opts, :strict, false), do: {:error, reason}, else: :error
+    if Keyword.get(opts, :strict, false) or limit_violation?(reason), do: {:error, reason}, else: :error
   end
+
+  defp limit_violation?({:duplicate_key, _key}), do: true
+  defp limit_violation?({:max_depth_exceeded, _limit}), do: true
+  # A violation inside a further nested tag 24.
+  defp limit_violation?({:tag_decoder_failed, 24, reason}), do: limit_violation?(reason)
+  defp limit_violation?(_reason), do: false
 end
